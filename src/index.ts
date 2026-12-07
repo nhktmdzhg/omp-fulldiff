@@ -600,6 +600,11 @@ export default function extension(pi: ExtensionAPI): void {
       typeof ctx.cwd === 'string' ? ctx.cwd : process.cwd()
     ) as string;
 
+    // Plan/artifact writes (`local://` sandbox) have no file diff to review and
+    // must never be blocked by a missing preview — accept them as-is.
+    const targetPath = typeof input.path === 'string' ? input.path : '';
+    if (targetPath.startsWith('local://')) return;
+
     const ok = await enqueue(async (): Promise<boolean> => {
       const payload =
         event.toolName === 'edit'
