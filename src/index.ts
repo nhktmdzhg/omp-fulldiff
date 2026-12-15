@@ -156,17 +156,65 @@ interface ReviewPayload {
   filePath?: string;
 }
 
+// omp 19.6 sloppy / historical-sloppy / apply_patch dialect, from edit-input-paths.ts.
+// Only the first section header selects the dialect; later markers can be literal source.
+const COLON_START =
+  /^(?:[ \t]*\r?\n)*@@:(?:begin(?=\r?\n|$)|open(?= |\r?\n|$))/;
+const STARRED_START =
+  /^(?:[ \t]*\r?\n)*(?:\*{3}[ \t]+Begin Patch[ \t]*\r?\n(?:[ \t]*\r?\n)*)?\*{3}[ \t]+(Edit|Add|Update|Delete)[ \t]+File:/i;
+
 /**
  * Guess the EditMode from the payload shape, matching omp's per-mode schemas.
  * `replace` is the fallback (path + old_string/new_string, or path + content).
  */
 function detectEditMode(input: Record<string, unknown>): string {
-  const raw = typeof input.input === 'string' ? input.input.trimStart() : '';
-  if (raw.startsWith('§')) return 'sloppy';
-  if (raw.startsWith('[')) return 'hashline';
-  if (raw.startsWith('***')) return 'apply_patch';
+  const raw = typeof input.input === 'string' ? input.input : '';
+  if (COLON_START.test(raw)) return 'sloppy';
+  const starred = STARRED_START.exec(raw);
+  if (starred) {
+    return starred[1]!.toLowerCase() === 'edit' ? 'sloppy' : 'apply_patch';
+  }
+  if (raw.trimStart().startsWith('[')) return 'hashline';
   if (Array.isArray(input.edits)) return 'patch';
   return 'replace';
+}
+
+function decodeEditPath(raw: string): string {
+  const trimmed = raw.replace(/\s+all$/i, '').trim();
+  if (!trimmed.startsWith('"')) return trimmed;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return typeof parsed === 'string' ? parsed : '';
+  } catch {
+    return '';
+  }
+}
+
+/** Every target path an edit/write payload declares (replace path, `@@:open`, `*** Edit File:`, apply_patch). */
+function editTargetPaths(input: Record<string, unknown>): string[] {
+  const direct = typeof input.path === 'string' ? input.path : '';
+  if (direct.length > 0) return [direct];
+  const raw = typeof input.input === 'string' ? input.input : '';
+  if (raw.length === 0) return [];
+  const paths: string[] = [];
+  for (const line of raw.split('\n')) {
+    const row = line.replace(/\r$/, '');
+    if (row.startsWith('@@:end')) break;
+    let header: string | undefined;
+    if (row.startsWith('@@:open ')) {
+      const rest = row.slice(8).trim();
+      if (!/(?:^|\s)all$/i.test(rest)) header = rest;
+    } else {
+      const historical = /^\*{3}[ \t]+Edit[ \t]+File:[ \t]*(.+)$/i.exec(row);
+      const patch = /^\*\*\* (?:(?:Add|Update|Delete) File:|Move to:) (.+)$/.exec(row);
+      if (historical) header = historical[1]!;
+      else if (patch) header = patch[1]!;
+    }
+    if (header === undefined) continue;
+    const path = decodeEditPath(header);
+    if (path.length > 0) paths.push(path);
+  }
+  return paths;
 }
 
 /** Fuzzy knobs the native edit tool would use for this session. */
@@ -601,9 +649,12 @@ export default function extension(pi: ExtensionAPI): void {
     ) as string;
 
     // Plan/artifact writes (`local://` sandbox) have no file diff to review and
-    // must never be blocked by a missing preview — accept them as-is.
-    const targetPath = typeof input.path === 'string' ? input.path : '';
-    if (targetPath.startsWith('local://')) return;
+    // must never be blocked by a missing preview — accept them as-is when every
+    // target the payload declares lives under `local://`.
+    const targets = editTargetPaths(input);
+    if (targets.length > 0 && targets.every((p) => p.startsWith('local://'))) {
+      return;
+    }
 
     const ok = await enqueue(async (): Promise<boolean> => {
       const payload =
