@@ -149,11 +149,26 @@ async function gateBashCommand(
   return undefined;
 }
 
+interface ReviewFileDiff {
+  path: string;
+  diff: string;
+}
+
+type ReviewResult =
+  | { kind: 'approve' }
+  | { kind: 'deny' }
+  | { kind: 'partial'; rejected: string[] };
+
 interface ReviewPayload {
   title: string;
   diff: string;
   /** Real file path used for context-line syntax highlighting (diff payloads only). */
   filePath?: string;
+  /** Multi-file edit: one preview per file, reviewed and accepted/rejected individually. */
+  files?: ReviewFileDiff[];
+  /** Edit mode + raw input so rejected files can be removed before the tool runs. */
+  mode?: string;
+  input?: Record<string, unknown>;
 }
 
 // omp 19.6 sloppy / historical-sloppy / apply_patch dialect, from edit-input-paths.ts.
@@ -215,6 +230,139 @@ function editTargetPaths(input: Record<string, unknown>): string[] {
     if (path.length > 0) paths.push(path);
   }
   return paths;
+}
+
+interface EditSection {
+  paths: string[];
+  lines: string[];
+}
+
+interface SplitEditInput {
+  preamble: string[];
+  sections: EditSection[];
+  footer: string[];
+}
+
+/** Split a freeform edit payload into per-file sections so rejected files can be removed. */
+function splitEditSections(raw: string, mode: string): SplitEditInput | null {
+  const lines = raw.split('\n');
+  const trimmedStart = raw.trimStart();
+  let headerOf: ((line: string) => string[] | undefined) | undefined;
+  let endOf: ((line: string) => boolean) | undefined;
+  if (mode === 'sloppy') {
+    if (COLON_START.test(raw)) {
+      headerOf = (line) => {
+        if (!line.startsWith('@@:open ')) return undefined;
+        const rest = line.slice(8).trim();
+        if (/(?:^|\s)all$/i.test(rest)) return undefined;
+        const path = decodeEditPath(rest);
+        return path.length > 0 ? [path] : undefined;
+      };
+      endOf = (line) => line.startsWith('@@:end');
+    } else if (trimmedStart.startsWith('***')) {
+      headerOf = (line) => {
+        const m = /^\*{3}[ \t]+Edit[ \t]+File:[ \t]*(.+)$/i.exec(line);
+        if (!m) return undefined;
+        const path = decodeEditPath(m[1]!);
+        return path.length > 0 ? [path] : undefined;
+      };
+      endOf = (line) => line.trim() === '*** End Patch';
+    }
+  } else if (mode === 'apply_patch') {
+    headerOf = (line) => {
+      const m = /^\*\*\* (?:(?:Add|Update|Delete) File): (.+)$/i.exec(line);
+      if (!m) return undefined;
+      const path = decodeEditPath(m[1]!);
+      return path.length > 0 ? [path] : undefined;
+    };
+    endOf = (line) => line.trim() === '*** End Patch';
+  } else if (mode === 'hashline') {
+    if (!trimmedStart.startsWith('[')) return null;
+    headerOf = (line) => {
+      const m = /^\[([^\]]+)\]\s*$/.exec(line.trimEnd());
+      if (!m) return undefined;
+      const body = m[1]!;
+      const hash = body.indexOf('#');
+      const rawPath = hash === -1 ? body : body.slice(0, hash);
+      const path = decodeEditPath(rawPath.trim());
+      return path.length > 0 ? [path] : undefined;
+    };
+    endOf = () => false;
+  } else {
+    return null;
+  }
+  if (headerOf === undefined || endOf === undefined) return null;
+  let first = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (headerOf(lines[i]!) !== undefined) {
+      first = i;
+      break;
+    }
+  }
+  if (first === -1) return null;
+  let end = lines.length;
+  for (let i = first; i < lines.length; i++) {
+    if (endOf(lines[i]!)) {
+      end = i;
+      break;
+    }
+  }
+  const body = lines.slice(first, end);
+  const sections: EditSection[] = [];
+  for (const line of body) {
+    const paths = headerOf(line);
+    if (paths !== undefined) {
+      sections.push({ paths: [...paths], lines: [line] });
+      continue;
+    }
+    const current = sections[sections.length - 1];
+    if (current === undefined) continue;
+    current.lines.push(line);
+    if (mode === 'apply_patch') {
+      const move = /^\*\*\* Move to: (.+)$/.exec(line);
+      if (move) {
+        const path = decodeEditPath(move[1]!);
+        if (path.length > 0) current.paths.push(path);
+      }
+    }
+  }
+  if (sections.length === 0) return null;
+  return { preamble: lines.slice(0, first), sections, footer: lines.slice(end) };
+}
+
+/** Drop the rejected files from an edit payload; null when the payload cannot be split. */
+function filterEditInput(
+  input: Record<string, unknown>,
+  mode: string,
+  rejected: readonly string[],
+): Record<string, unknown> | null {
+  const drop = new Set(rejected);
+  if (drop.size === 0) return input;
+  if (mode === 'patch' && Array.isArray(input.edits)) {
+    const kept = input.edits.filter((entry) => {
+      const path =
+        entry !== null && typeof entry === 'object'
+          ? (entry as Record<string, unknown>).path
+          : undefined;
+      return typeof path !== 'string' || !drop.has(path);
+    });
+    if (kept.length === 0 || kept.length === input.edits.length) return null;
+    return { ...input, edits: kept };
+  }
+  const raw = typeof input.input === 'string' ? input.input : '';
+  if (raw.length === 0) return null;
+  const parsed = splitEditSections(raw, mode);
+  if (parsed === null) return null;
+  const kept = parsed.sections.filter(
+    (section) => !section.paths.some((path) => drop.has(path)),
+  );
+  if (kept.length === 0 || kept.length === parsed.sections.length) return null;
+  const text = [
+    ...parsed.preamble,
+    ...kept.flatMap((section) => section.lines),
+    ...parsed.footer,
+  ].join('\n');
+  return { ...input, input: text };
 }
 
 /** Fuzzy knobs the native edit tool would use for this session. */
@@ -280,9 +428,10 @@ async function editPreview(
   // previews the same diff omp would apply. Seen-lines stays off: the preview
   // has no read provenance and must not reject otherwise-valid edits.
   const fuzzy = readEditFuzzy(settingsScope);
+  const mode = detectEditMode(input);
   const policy: EditPolicy = {
     cwd,
-    mode: detectEditMode(input),
+    mode,
     allowFuzzy: fuzzy.allowFuzzy,
     fuzzyThreshold: fuzzy.fuzzyThreshold,
     enforceSeenLines: false,
@@ -325,6 +474,23 @@ async function editPreview(
     session?.close();
   }
 
+  const entries = files.filter((f) => f.diff !== undefined || f.error !== undefined);
+  const rawInput = typeof input.input === 'string' ? input.input : '';
+  const filterable =
+    (mode === 'patch' && Array.isArray(input.edits)) ||
+    (rawInput.length > 0 && splitEditSections(rawInput, mode) !== null);
+  if (entries.length > 1 && filterable) {
+    return {
+      title: `edit ${entries.length} files${fuzzyNote}`,
+      diff: entries.map((f) => f.diff ?? '').join('\n'),
+      files: entries.map((f) => ({
+        path: f.path,
+        diff: f.diff ?? `⚠ ${f.error ?? 'preview unavailable'}`,
+      })),
+      mode,
+      input,
+    };
+  }
   const withDiff = files.filter((f) => f.diff);
   if (withDiff.length > 0) {
     return {
@@ -590,6 +756,194 @@ function createDiffReview(
   return { render, handleInput };
 }
 
+/** Multi-file review overlay: one file at a time, per-file accept/reject, scroll. */
+function createMultiFileReview(
+  title: string,
+  files: ReviewFileDiff[],
+  theme: unknown,
+  done: (result: ReviewResult) => void,
+): { render(width: number): string[]; handleInput(data: string): void } {
+  type Decision = 'pending' | 'accept' | 'reject';
+  const decisions: Decision[] = files.map(() => 'pending');
+  const colored: string[][] = files.map((f) => {
+    try {
+      return renderReviewDiff(f.diff, theme);
+    } catch {
+      return f.diff.split('\n');
+    }
+  });
+  let index = 0;
+  let scroll = 0;
+  let rows: string[] = colored[0] ?? [];
+  const maxScroll = (): number => Math.max(0, rows.length - BODY_ROWS);
+  const shortPath = (path: string): string => {
+    const parts = path.split('/');
+    return parts.length > 2 ? `…/${parts.slice(-2).join('/')}` : path;
+  };
+  const markOf = (decision: Decision): string =>
+    decision === 'accept' ? '✓' : decision === 'reject' ? '✗' : '·';
+  const moveTo = (next: number): void => {
+    if (next < 0 || next >= files.length || next === index) return;
+    index = next;
+    scroll = 0;
+  };
+  const advance = (): void => {
+    for (let step = 1; step <= files.length; step++) {
+      const candidate = (index + step) % files.length;
+      if (decisions[candidate] === 'pending') {
+        moveTo(candidate);
+        return;
+      }
+    }
+    moveTo((index + 1) % files.length);
+  };
+
+  const render = (width: number): string[] => {
+    const w = Math.max(1, width);
+    const wrapped: string[] = [];
+    for (const line of colored[index] ?? []) wrapped.push(...wrapDiffRow(line, w));
+    rows = wrapped;
+    if (scroll > maxScroll()) scroll = maxScroll();
+    const current = files[index]!;
+    const accepted = decisions.filter((d) => d === 'accept').length;
+    const rejected = decisions.filter((d) => d === 'reject').length;
+    const counts =
+      accepted || rejected ? ` · ✓${accepted} ✗${rejected}` : '';
+    const lines: string[] = [
+      fg(
+        theme,
+        'accent',
+        truncate(
+          replaceTabs(
+            `${title} · file ${index + 1}/${files.length} · ${current.path}${counts}`,
+          ),
+          w,
+        ),
+        'accent',
+      ),
+    ];
+    const tabs = files
+      .map((file, i) => {
+        const label = `${i + 1}${markOf(decisions[i]!)} ${shortPath(file.path)}`;
+        if (decisions[i] === 'accept') {
+          return fg(theme, 'toolDiffAdded', label, 'success');
+        }
+        if (decisions[i] === 'reject') {
+          return fg(theme, 'toolDiffRemoved', label, 'error');
+        }
+        return fg(theme, 'dim', label, 'dim');
+      })
+      .join(fg(theme, 'dim', '  ', 'dim'));
+    lines.push(truncate(replaceTabs(tabs), w));
+    lines.push(
+      fg(
+        theme,
+        'dim',
+        truncate(
+          replaceTabs(
+            '[ ] ←→ h/l file · a accept · x reject · y/Enter approve · n/Esc deny · j/k scroll',
+          ),
+          w,
+        ),
+        'dim',
+      ),
+    );
+    const start = scroll;
+    const end = Math.min(rows.length, start + BODY_ROWS);
+    for (let i = start; i < end; i++) lines.push(rows[i]!);
+    if (end < rows.length) {
+      lines.push(
+        fg(
+          theme,
+          'dim',
+          truncate(
+            replaceTabs(`… ${rows.length - end} more lines (j to scroll)`),
+            w,
+          ),
+          'dim',
+        ),
+      );
+    }
+    return lines;
+  };
+
+  const handleInput = (data: string): void => {
+    const key = decodeFirstKey(data);
+    if (key === undefined) return;
+    switch (key.id) {
+      case 'escape':
+      case 'n':
+        done({ kind: 'deny' });
+        return;
+      case 'y':
+      case 'enter':
+      case 'return': {
+        const rejected = files
+          .filter((_, i) => decisions[i] === 'reject')
+          .map((file) => file.path);
+        if (rejected.length === files.length) {
+          done({ kind: 'deny' });
+        } else if (rejected.length > 0) {
+          done({ kind: 'partial', rejected });
+        } else {
+          done({ kind: 'approve' });
+        }
+        return;
+      }
+      case 'a':
+        decisions[index] = 'accept';
+        advance();
+        return;
+      case 'x':
+        decisions[index] = 'reject';
+        advance();
+        return;
+      case '[':
+      case 'left':
+      case 'h':
+      case 'shift+tab':
+        moveTo((index - 1 + files.length) % files.length);
+        return;
+      case ']':
+      case 'right':
+      case 'l':
+      case 'tab':
+        moveTo((index + 1) % files.length);
+        return;
+      case 'j':
+      case 'down':
+        scroll = Math.min(scroll + 1, maxScroll());
+        return;
+      case 'k':
+      case 'up':
+        scroll = Math.max(0, scroll - 1);
+        return;
+      case 'pageDown':
+        scroll = Math.min(scroll + BODY_ROWS, maxScroll());
+        return;
+      case 'pageUp':
+        scroll = Math.max(0, scroll - BODY_ROWS);
+        return;
+      case 'home':
+      case 'g':
+        scroll = 0;
+        return;
+      case 'end':
+      case 'shift+g':
+        scroll = maxScroll();
+        return;
+      default:
+        if (key.id.length === 1 && key.id >= '1' && key.id <= '9') {
+          const target = Number(key.id) - 1;
+          if (target < files.length) moveTo(target);
+        }
+        return;
+    }
+  };
+
+  return { render, handleInput };
+}
+
 export default function extension(pi: ExtensionAPI): void {
   pi.on('tool_call', async (event, ctx) => {
     if (event.toolName === 'eval') {
@@ -656,20 +1010,34 @@ export default function extension(pi: ExtensionAPI): void {
       return;
     }
 
-    const ok = await enqueue(async (): Promise<boolean> => {
-      const payload =
+    let payload: ReviewPayload | undefined;
+    const result = await enqueue(async (): Promise<ReviewResult> => {
+      payload =
         event.toolName === 'edit'
           ? await editPreview(input, cwd, pi.pi.settings)
           : await writePreview(input, cwd);
       try {
-        return await ctx.ui.custom<boolean>(
+        return await ctx.ui.custom<ReviewResult>(
           (ui, theme, _keybindings, done) => {
             try {
+              if (payload?.files && payload.files.length > 1) {
+                return createMultiFileReview(
+                  payload.title,
+                  payload.files,
+                  theme,
+                  done,
+                );
+              }
               // Changed words only: red for removed, green for added.
-              const colored = renderReviewDiff(payload.diff, theme);
-              return createDiffReview(payload.title, colored, theme, done);
+              const colored = renderReviewDiff(payload?.diff ?? '', theme);
+              return createDiffReview(
+                payload?.title ?? '',
+                colored,
+                theme,
+                (ok) => done({ kind: ok ? 'approve' : 'deny' }),
+              );
             } catch {
-              done(false);
+              done({ kind: 'deny' });
               return undefined;
             }
           },
@@ -677,11 +1045,24 @@ export default function extension(pi: ExtensionAPI): void {
         );
       } catch {
         // UI failed to open (non-interactive mode); already guarded by hasUI.
-        return false;
+        return { kind: 'deny' } as ReviewResult;
       }
     });
-    if (ok === false) {
+    if (result.kind === 'deny') {
       return { block: true, reason: 'Denied by user' };
+    }
+    if (result.kind === 'partial') {
+      const revised =
+        payload?.input !== undefined && payload.mode !== undefined
+          ? filterEditInput(payload.input, payload.mode, result.rejected)
+          : null;
+      if (revised === null) {
+        return { block: true, reason: 'Denied by user' };
+      }
+      return {
+        input: revised,
+        additionalContext: `User rejected edits to: ${result.rejected.join(', ')}. Only the remaining files were applied.`,
+      };
     }
     // approve: return nothing → tool runs with the original input
   });
